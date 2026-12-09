@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+unkosh.db
+unkosh.db-journal
+unkosh.db-wal
+uploads/wav/*.wav
+.DS_Store
