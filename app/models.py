@@ -19,6 +19,8 @@ STATUS_LABELS = {
     "rejected": "Кайра жаздыруу",
 }
 
+ALLOWED_CATEGORIES = ("STT", "TTS")
+
 CATEGORY_POINTS = {
     "STT": 10,
     "TTS": 20,
@@ -46,6 +48,8 @@ class Prompt(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     category: Mapped[str] = mapped_column(String(16), index=True, nullable=False)  # "STT" or "TTS"
     text: Mapped[str] = mapped_column(Text, nullable=False)
+    difficulty: Mapped[str] = mapped_column(String(16), default="medium", nullable=False)  # easy | medium | hard
+    points: Mapped[int] = mapped_column(Integer, default=10, nullable=False)
     domain: Mapped[str] = mapped_column(String(64), default="banking", nullable=False)
     hint: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

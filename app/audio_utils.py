@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import logging
 import os
 import shutil
@@ -120,7 +121,7 @@ def _convert_with_ffmpeg(ffmpeg_bin: str, src_path: Path, dst_path: Path) -> Non
         "wav",
         str(dst_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
     if proc.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size == 0:
         err_msg = (proc.stderr or proc.stdout or "Unknown ffmpeg error").strip()
         raise RuntimeError(f"ffmpeg conversion failed: {err_msg}")
@@ -138,7 +139,7 @@ def _convert_with_afconvert(afconvert_bin: str, src_path: Path, dst_path: Path) 
         str(src_path),
         str(dst_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=False)
     if proc.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size == 0:
         err_msg = (proc.stderr or proc.stdout or "Unknown afconvert error").strip()
         raise RuntimeError(f"afconvert conversion failed: {err_msg}")
@@ -180,14 +181,16 @@ def _normalize_pcm_wav_pure_python(src_path: Path, dst_path: Path) -> None:
             out_wf.writeframes(b"")
         return
 
-    # Decode PCM samples into signed 16-bit range [-32768, 32767]
+    # Decode PCM samples into compact signed 16-bit array [-32768, 32767] (handles multi-minute interviews cleanly)
+    decoded = array("h")
     if sampwidth == 2:
         actual_count = len(raw_bytes) // 2
-        decoded = list(struct.unpack(f"<{actual_count}h", raw_bytes[: actual_count * 2]))
+        decoded.frombytes(raw_bytes[: actual_count * 2])
+        if os.sys.byteorder != "little":
+            decoded.byteswap()
     elif sampwidth == 1:
-        decoded = [((b - 128) << 8) for b in raw_bytes]
+        decoded.extend(((b - 128) << 8) for b in raw_bytes)
     elif sampwidth == 3:
-        decoded = []
         for idx in range(0, len(raw_bytes) - 2, 3):
             # Take upper 16 bits of 24-bit signed little-endian PCM
             val = raw_bytes[idx + 1] | (raw_bytes[idx + 2] << 8)
@@ -197,7 +200,7 @@ def _normalize_pcm_wav_pure_python(src_path: Path, dst_path: Path) -> None:
     elif sampwidth == 4:
         actual_count = len(raw_bytes) // 4
         ints32 = struct.unpack(f"<{actual_count}i", raw_bytes[: actual_count * 4])
-        decoded = [max(-32768, min(32767, v >> 16)) for v in ints32]
+        decoded.extend(max(-32768, min(32767, v >> 16)) for v in ints32)
     else:
         raise ValueError(f"Unsupported PCM sample width: {sampwidth} bytes")
 
@@ -206,10 +209,10 @@ def _normalize_pcm_wav_pure_python(src_path: Path, dst_path: Path) -> None:
         mono = decoded
     else:
         usable = (len(decoded) // nchannels) * nchannels
-        mono = [
-            int(sum(decoded[i : i + nchannels]) / nchannels)
-            for i in range(0, usable, nchannels)
-        ]
+        mono = array(
+            "h",
+            (int(sum(decoded[i : i + nchannels]) / nchannels) for i in range(0, usable, nchannels)),
+        )
 
     # Resample to 16000 Hz using linear interpolation
     if src_rate == TARGET_SAMPLE_RATE or len(mono) == 0:
@@ -218,10 +221,10 @@ def _normalize_pcm_wav_pure_python(src_path: Path, dst_path: Path) -> None:
         src_len = len(mono)
         dst_len = max(1, int(round(src_len * (TARGET_SAMPLE_RATE / float(src_rate)))))
         if dst_len == 1 or src_len == 1:
-            resampled = [mono[0]] * dst_len
+            resampled = array("h", [mono[0]] * dst_len)
         else:
             scale = (src_len - 1) / float(dst_len - 1)
-            resampled = []
+            resampled = array("h")
             for j in range(dst_len):
                 pos = j * scale
                 idx = int(pos)
@@ -231,7 +234,13 @@ def _normalize_pcm_wav_pure_python(src_path: Path, dst_path: Path) -> None:
                 sample = int(round(s0 + (s1 - s0) * frac))
                 resampled.append(max(-32768, min(32767, sample)))
 
-    packed = struct.pack(f"<{len(resampled)}h", *resampled)
+    if os.sys.byteorder != "little":
+        out_arr = array("h", resampled)
+        out_arr.byteswap()
+        packed = out_arr.tobytes()
+    else:
+        packed = resampled.tobytes()
+
     with wave.open(str(dst_path), "wb") as out_wf:
         out_wf.setnchannels(TARGET_CHANNELS)
         out_wf.setsampwidth(TARGET_SAMPLE_WIDTH)
@@ -259,9 +268,6 @@ async def save_and_normalize_upload(
                 )
 
     src_ext = _infer_extension(upload)
-    raw_bytes = await upload.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
     wav_dir = upload_root / "wav"
     wav_dir.mkdir(parents=True, exist_ok=True)
@@ -271,9 +277,22 @@ async def save_and_normalize_upload(
     dst_path = wav_dir / out_filename
     relative_path = f"wav/{out_filename}"
 
+    header_magic = b""
+    total_written = 0
     with tempfile.NamedTemporaryFile(suffix=src_ext, delete=False) as tmp_in:
-        tmp_in.write(raw_bytes)
         tmp_src_path = Path(tmp_in.name)
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            if not header_magic:
+                header_magic = chunk[:4]
+            tmp_in.write(chunk)
+            total_written += len(chunk)
+
+    if total_written == 0:
+        tmp_src_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
 
     engine_used = "raw_fallback"
     conversion_errors = []
@@ -290,7 +309,7 @@ async def save_and_normalize_upload(
                 logger.warning("ffmpeg failed (%s); attempting fallback normalizer.", exc)
 
         # 2. Pure-Python stdlib wave normalizer (handles uncompressed PCM .wav without ffmpeg)
-        if engine_used == "raw_fallback" and (src_ext == ".wav" or raw_bytes[:4] == b"RIFF"):
+        if engine_used == "raw_fallback" and (src_ext == ".wav" or header_magic == b"RIFF"):
             try:
                 _normalize_pcm_wav_pure_python(tmp_src_path, dst_path)
                 engine_used = "python_wave"
